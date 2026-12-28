@@ -1,37 +1,52 @@
-# Design Write-Up: Decisions, Trade-offs, Assumptions & Next Steps
+# Write-Up
 
-## 1. Product Thinking Before Code
-Instead of building a generic CRUD checklist app, I anchored the architecture around the three friction points called out in the assignment:
-1. **Reviewer fatigue** → Reviewers shouldn't spend 5+ minutes opening attachments just to realize a field is missing or an audit log contains a warning. ClearCheck pushes automated pre-screening, prior-cycle diffs, highlighted log lines, keyboard triage (`J`/`K`/`A`/`F`/`R`), canned templates, and batch approval for low-risk submissions to the front.
-2. **Rigid single-step approvals** → Check owners need workflows that stay lightweight for routine items and automatically escalate when risk, spend, PII, or lateness changes. ClearCheck models workflow stages as ordered rules evaluated against submission context, with an interactive **Live Routing Simulator** so owners can test rules before rolling them out.
-3. **Dual-role confusion** → Real employees submit evidence for some checks and review others. Global roles ("Admin" vs "User") break down immediately here. ClearCheck scopes roles **per check and per workflow step**, presents a single **Unified Inbox** with unmistakable `SUBMIT` / `REVIEW` / `FOLLOW-UP` pills, and enforces **Separation of Duties (SoD)** with automatic fallback rerouting.
+ClearCheck is a lightweight internal operations tool for collecting evidence (screenshots, audit logs, receipts, acknowledgements), reviewing submissions, tracking flagged/risky items, and managing follow-ups.
 
----
+## Why I built it this way
 
-## 2. Architecture & Key Engineering Choices (Options Considered)
+Rather than treating this as a generic checklist app, I organized both the backend and UI around the three problems in the brief:
 
-| Decision | Options Considered | Choice & Why |
-| --- | --- | --- |
-| **Database** | (a) In-memory mock array, (b) `better-sqlite3`, (c) Postgres, (d) Node built-in `node:sqlite` | **Chose `node:sqlite` (`DatabaseSync`).** Gives real SQL schema, foreign keys, WAL durability, and full persistence across restarts with **zero native compilation issues** or external DB setup on Node 22.5+/25. Trade-off: `node:sqlite` is still marked experimental in Node, so for production I'd migrate the repository layer (`server/src/db/database.ts`) to PostgreSQL (via Drizzle or Prisma). |
-| **Pre-Screening Intelligence** | (a) Call an external LLM API, (b) Deterministic rule-based engine, (c) Hybrid pipeline | **Chose a deterministic rule-based engine** (`preScreenEngine.ts`) for the prototype. It is instant, 100% reproducible, unit-testable, requires zero API keys for evaluators, and cleanly isolates where an LLM/OCR layer plugs in later (e.g., extracting invoice amounts from PDFs or summarizing long log files). |
-| **Workflow Rule Engine** | (a) Hardcoded `if/else` per check, (b) JSON rule DSL evaluated by pure function, (c) External BPMN engine (Temporal/Camunda) | **Chose a pure JSON rule DSL engine** (`routingEngine.ts`). Keeps the backend and Live Routing Simulator backed by the exact same evaluation code, stays easy to read/extend, and avoids heavyweight workflow infrastructure for an internal ops tool. |
-| **Evidence Storage** | (a) Base64 blobs in DB, (b) Local disk `data/uploads/` + metadata/hash in SQLite, (c) S3 | **Chose local disk + SQLite SHA-256 metadata.** Keeps the DB small, enables real file uploads + instant browser preview + duplicate checksum detection, and maps cleanly to S3/GCS presigned URLs in production. |
-| **Authentication / Roles** | (a) Full password/OAuth login, (b) Header persona switcher | **Chose a persona switcher** so evaluators can immediately verify dual-role behavior and Separation of Duties across 5 realistic users without juggling logins. Production would swap this for SSO (SAML/OIDC) while keeping the exact same per-check role & SoD model. |
+1. **Reviews take too long.** Most of a reviewer's time goes to opening attachments, checking if required fields were filled out, and hunting through logs. ClearCheck runs a pre-screen pass when evidence is submitted — checking completeness, duplicate file hashes, prior-cycle variance, and suspicious log lines — and surfaces that right beside an inline viewer. For clearing the queue quickly, there's keyboard triage (`J`/`K` to move, `A` approve, `F` flag, `R` request changes), reusable feedback snippets, and batch approval for low-risk complete items.
+2. **Checks need conditional, multi-step reviews.** Routine low-risk items shouldn't drag through Security and Finance every time, while risky or high-value ones need escalation. Each check has ordered stages with optional rule groups (`amount`, `vendorTier`, `riskLevel`, `containsPii`, `isOverdue`, etc.) plus dynamic approver overrides by department. Because conditional rules are easy to misconfigure, the builder includes a live simulator right next to the form so check owners can test scenarios before saving.
+3. **People wear two hats.** Hard global roles like "Admin" vs "Submitter" break down as soon as an engineering manager has to submit their own access audit while also reviewing policy acknowledgements. Here, roles are scoped to each check and workflow step. Everything lands in one **My Inbox** view tagged clearly as `REVIEW`, `SUBMIT`, or `FOLLOW-UP`, and separation of duties prevents anyone from approving their own submission even if they're normally the reviewer for that step.
 
----
+## Key decisions and trade-offs
 
-## 3. Explicit Assumptions
-- **Internal single-tenant org**: All seeded users belong to one organization with departments (`Engineering`, `Finance`, `Security`, `Operations`, `People`, `Product`).
-- **Sequential stage progression**: Multi-step approvals run sequentially (Step 1 → Step 2 → Step 3), skipping stages whose condition group evaluates to false.
-- **No self-review**: A submitter may never approve, flag, or request changes on their own submission. If a dynamic rule or default assignment resolves to the submitter, ClearCheck automatically reroutes to the step's fallback reviewer (or user's backup reviewer / check owner) and logs an immutable `sod_rerouted` event.
-- **Risk scores are additive heuristics**: Clamped to `0–100` (`<22` low, `22–44` medium, `45–69` high, `≥70` critical) to prioritize the queue and drive escalation rules.
-- **Sample assets**: Pre-seeded screenshots, invoices, and documents are generated as clean SVGs so evaluators see realistic visual evidence immediately without needing external image dependencies.
+**SQLite via Node's built-in `node:sqlite`**
+- *Options:* in-memory mock data, `better-sqlite3`, Postgres, or `node:sqlite`.
+- *Choice:* `node:sqlite` (`DatabaseSync`). I wanted real relational persistence across restarts without forcing anyone running the repo to compile native addons or spin up Docker/Postgres.
+- *Trade-off:* `node:sqlite` is still experimental in Node and requires Node 22.5+ (I tested on `v25.2.1`). In a real deployment, I'd swap `server/src/db/database.ts` for Postgres with Drizzle or Prisma.
 
----
+**Deterministic pre-screening instead of calling an LLM**
+- *Options:* live LLM API call, deterministic rule-based checks, or a hybrid pipeline.
+- *Choice:* Deterministic rules in `server/src/engine/preScreenEngine.ts`. It's fast, repeatable, easy to unit-test, and runs cleanly offline with no API keys required.
+- *Trade-off:* It won't catch subtle semantic issues in free-form documents the way a model could. Keeping it behind a clean module boundary makes it straightforward to plug in OCR or LLM extraction later while leaving hard policy checks deterministic.
 
-## 4. What I Would Build Next
-1. **Real OCR & LLM-Assisted Evidence Extraction**: Parse uploaded PDFs/images to auto-populate `amount`, `vendorName`, `date`, and detect signature presence — while keeping deterministic rules as the enforceable guardrail.
-2. **Parallel Approval Groups & Quorum Rules**: Support "2 of 3 Finance reviewers" or parallel Legal + Security sign-offs at the same stage.
-3. **Slack / Email Nudges & Automated Escalations**: Scheduled reminders for overdue checks, approaching SLA breaches, and open follow-ups, plus one-click policy acknowledgements from Slack.
-4. **Immutable Exportable Audit Packs**: Generate a single ZIP/PDF dossier per quarter containing all approved submissions, SHA-256 manifests, resolved routing rules, and review timelines.
-5. **SSO, RBAC Hardening & Multi-Tenancy**: Replace the demo persona switcher with OIDC auth, tenant-scoped PostgreSQL tables, and strict server-side authorization checks verifying the acting user belongs to `activeStep.approverIds`.
+**A small JSON rule engine shared by runtime and preview**
+- *Options:* hardcoded `if/else` routing per check, a pure JSON rule engine, or a full workflow engine like Temporal.
+- *Choice:* A pure function (`resolveWorkflowSteps` in `server/src/engine/routingEngine.ts`) that takes check steps, submission context, and users, and returns active vs. skipped stages with reasons.
+- *Trade-off:* It handles sequential stages well, not parallel branches or quorum approvals. The big upside is simplicity and zero drift — the Live Routing Simulator calls the exact same server function (`POST /api/checks/simulate-routing`) that actual submissions use.
+
+**Local disk storage + SHA-256 hashes in SQLite**
+- *Options:* base64 blobs in SQLite, local `data/uploads/` folder with hashes in SQLite, or S3.
+- *Choice:* Local disk with metadata and SHA-256 checksums in SQLite. That keeps the database light, supports real file uploads and inline previews, and enables duplicate-evidence detection out of the box. In production this maps directly to presigned S3/GCS URLs.
+
+**Persona switcher instead of auth**
+- *Options:* full login/session auth vs. a header persona switcher.
+- *Choice:* A persona switcher across 5 seeded users so anyone reviewing the prototype can flip between dual-role users and verify separation of duties in seconds.
+
+## Assumptions
+
+- **Single internal org:** All seeded users belong to one company with six departments (`Engineering`, `Finance`, `Security`, `Operations`, `People`, `Product`).
+- **Sequential steps:** Stages run in order (Step 1, Step 2, Step 3), skipping any stage whose conditions don't match.
+- **Strict self-review block:** A submitter cannot approve, flag, or request changes on their own submission. When a step resolves to the submitter, the router falls back to the step's fallback reviewer (or the user's backup reviewer / another check owner) and logs a `sod_rerouted` audit event.
+- **Additive risk scoring:** Pre-screen scores are clamped to `0–100` (`<22` low, `22–44` medium, `45–69` high, `70+` critical) to sort the review queue and trigger escalations.
+- **Generated sample assets:** Pre-seeded screenshots, receipts, and docs are generated as SVGs on first boot so previews work immediately with no external asset dependencies.
+
+## What I would build next
+
+- **OCR and LLM-assisted extraction:** Pull `amount`, `vendorName`, dates, and signature presence from uploaded PDFs/images to pre-fill forms and catch mismatches against metadata.
+- **Parallel stages and quorum rules:** Support things like "2 of 3 Finance reviewers" or parallel Legal + Security review at the same step.
+- **Reminders and Slack workflows:** Automated nudges for overdue items and SLA deadlines, plus quick acknowledgement submissions directly from Slack.
+- **Tighter authorization and multi-tenancy:** Replace the persona switcher with SSO (SAML/OIDC), move to tenant-scoped Postgres tables, and enforce step-level reviewer membership (`actorId` in `activeStep.approverIds`) on every review endpoint — right now the backend strictly blocks self-review (`403`), while step membership is filtered in the UI.
+- **Exportable audit packs:** One-click quarterly ZIP/PDF export containing approved evidence, SHA-256 checksums, matched routing rules, and review history.
